@@ -1,9 +1,8 @@
+import asyncio
+import functools
 import logging
 
-from preston import Preston
-
 logger = logging.getLogger("discord.main.utils")
-import functools
 
 
 async def lookup(preston, string, return_type):
@@ -25,13 +24,14 @@ async def lookup(preston, string, return_type):
         return int(string)
     except ValueError:
         try:
-            result = preston.post_op(
+            result = await asyncio.to_thread(
+                preston.post_op,
                 'post_universe_ids',
                 path_data={},
                 post_data=[string]
             )
             return int(max(result[return_type], key=lambda x: x["id"])["id"])
-        except (ValueError, KeyError):
+        except (ValueError, KeyError, TypeError):
             raise ValueError("Could not parse that character!")
 
 
@@ -47,5 +47,13 @@ def command_error_handler(func):
             return await func(*args, **kwargs)
         except Exception as e:
             logger.error(f"Error in /{func.__name__} command: {e}", exc_info=True)
+            message = "Something went wrong while running this command."
+            try:
+                if interaction.response.is_done():
+                    await interaction.followup.send(message, ephemeral=True)
+                else:
+                    await interaction.response.send_message(message, ephemeral=True)
+            except Exception:
+                logger.error("Failed to send error message to user", exc_info=True)
 
     return wrapper

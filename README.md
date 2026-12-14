@@ -24,7 +24,6 @@ TLDR: Create an env file and fill it in with the CCP and Discord info, then run 
     ```
 3. Head over to the [Discord Developers Website](https://discord.com/developers/) and create yourself an application.
     - Go to the "Bot" section and reset the token, then copy the new one. Put it in the .env file (`DISCORD_TOKEN=`).
-    - Enable the "Message Content Intent" in the Bot section.
     - Invite your bot to your server in the "OAuth2" section. In the URL Generator, click on "Bot" and then
     further down "Send Messages" and "Read Mesasges/View Channels". Follow the generated URL and add the bot to your server.
     - Add your discord id under `ADMIN` to your .env file.

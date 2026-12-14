@@ -1,3 +1,4 @@
+import asyncio
 import logging
 import os
 import secrets
@@ -7,10 +8,10 @@ import discord
 from discord import Interaction, app_commands
 from discord.ext import commands
 from preston import Preston
-from requests.exceptions import HTTPError
 
-from callback_server import callback_server
-from contacts import add_contact, remove_contact, add_external_contact, remove_external_contact
+from callback_server import start_callback_server
+from contacts import add_contact, remove_contact, add_external_contact, remove_external_contact, \
+    authenticate_character
 from models import initialize_database, User, Challenge, Character, ExternalContact
 from utils import lookup, command_error_handler
 
@@ -21,10 +22,15 @@ logger.setLevel(logging.INFO)
 # Initialize the database
 initialize_database()
 
+ADMIN_ID = int(os.environ["ADMIN"])
+
 
 def token_callback(preston):
     character_id = preston.whoami()["character_id"]
-    character = Character.get(character_id=character_id)
+    character = Character.get_or_none(Character.character_id == str(character_id))
+    if character is None:
+        # Character is not (or no longer) stored, e.g. during its first authentication
+        return
     character.token = preston.refresh_token
     character.save()
 
@@ -39,29 +45,58 @@ base_preston = Preston(
     refresh_token_callback=token_callback,
 )
 
+
+def is_admin(interaction: Interaction) -> bool:
+    return interaction.user.id == ADMIN_ID
+
+
+def public_character_name(character_id) -> str:
+    """Look up a character name without authentication."""
+    try:
+        return base_preston.get_op("get_characters_character_id", character_id=str(character_id)).get("name")
+    except Exception:
+        logger.warning(f"Could not look up name of character {character_id}", exc_info=True)
+        return str(character_id)
+
+
+def resolve_characters(characters) -> tuple[list[str], list[str]]:
+    """Return (names of characters with working tokens, names of characters with broken tokens)."""
+    names, dead_names = [], []
+    for character in characters:
+        authed_preston = authenticate_character(base_preston, character)
+        if authed_preston is None:
+            dead_names.append(public_character_name(character.character_id))
+        else:
+            names.append(authed_preston.whoami()["character_name"])
+    return names, dead_names
+
+
+class ContactsBot(commands.Bot):
+    async def setup_hook(self):
+        # Runs once on startup, unlike on_ready which fires on every reconnect
+        await start_callback_server(base_preston, add_contact)
+        try:
+            synced = await self.tree.sync()
+            logger.info(f"Synced {len(synced)} slash commands.")
+        except Exception as e:
+            logger.error(f"Failed to sync commands: {e}", exc_info=True)
+
+
 # Setup Discord
 intents = discord.Intents.default()
-intents.messages = True
-intents.message_content = True
-bot = commands.Bot(command_prefix="/", intents=intents)
+bot = ContactsBot(command_prefix="/", intents=intents)
 
 
 @bot.event
 async def on_ready():
     logger.info(f"Logged in as {bot.user} (ID: {bot.user.id})")
-    try:
-        synced = await bot.tree.sync()
-        logger.info(f"Synced {len(synced)} slash commands.")
-    except Exception as e:
-        logger.error(f"Failed to sync commands: {e}", exc_info=True)
-    callback_server.start(base_preston, add_contact)
 
 
 @bot.tree.command(name="info", description="Returns a list of currently registered users and characters.")
 @command_error_handler
 async def info(interaction: discord.Interaction):
     """Returns a list of currently registered users and characters."""
-    if interaction.user.id != int(os.getenv("ADMIN")):
+    if not is_admin(interaction):
         await interaction.response.send_message("You do not have rights to display all info.", ephemeral=True)
         return
 
@@ -69,36 +104,21 @@ async def info(interaction: discord.Interaction):
 
     user_responses = []
     dead_characters = []
-    users = User.select()
-    if not users.exists():
-        user_responses.append(f"<no users registered>")
+    users = list(User.select())
+    if not users:
+        user_responses.append("<no users registered>")
     else:
         for user in users:
-            character_names = []
-            for character in user.characters:
-                try:
-                    authed_preston = base_preston.authenticate_from_token(character.token)
-                except HTTPError as exp:
-                    character_name = base_preston.get_op(
-                        "get_characters_character_id",
-                        character_id=character.character_id
-                    ).get("name")
-                    dead_characters.append(f" - {character_name}")
-                    continue
-                character_name = authed_preston.whoami()["character_name"]
-                character_names.append(f" - {character_name}")
+            names, dead_names = await asyncio.to_thread(resolve_characters, list(user.characters))
+            dead_characters.extend(f" - {name}" for name in dead_names)
 
-            if character_names:
-                character_names_body = "\n".join(character_names)
+            if names:
+                character_names_body = "\n".join(f" - {name}" for name in names)
             else:
-                character_names_body = "\n<no authorized characters>"
+                character_names_body = "<no authorized characters>"
             user_responses.append(f"### User <@{user.user_id}>\n{character_names_body}")
 
-    if user_responses:
-        user_responses_body = "## Users\n"
-        user_responses_body += "\n".join(user_responses)
-    else:
-        user_responses_body = "<no authorized users>"
+    user_responses_body = "## Users\n" + "\n".join(user_responses)
 
     if dead_characters:
         dead_character_response_body = "\n## Characters with broken permissions\n"
@@ -108,22 +128,23 @@ async def info(interaction: discord.Interaction):
 
     # Deal with externally linked Characters, Corporations or Alliances
     external_response = []
-    externals = ExternalContact.select()
-    if not externals.exists():
-        external_response.append(f"<no users registered>")
+    external_ids = [int(e.contact_id) for e in ExternalContact.select()]
+    if not external_ids:
+        external_response.append("<no external contacts>")
     else:
-
-        results = base_preston.post_op(
-            "post_universe_names",
-            path_data={"datasource": "tranquility"},  # Added because Preston is broken
-            post_data=[e.contact_id for e in externals],
-        )
+        results = []
+        for i in range(0, len(external_ids), 1000):
+            results += await asyncio.to_thread(
+                base_preston.post_op,
+                "post_universe_names",
+                path_data={"datasource": "tranquility"},  # Added because Preston is broken
+                post_data=external_ids[i:i + 1000],
+            )
 
         for external_type in ["character", "corporation", "alliance"]:
-            externals_per_type = []
-            for result in results:
-                if result.get("category") == external_type:
-                    externals_per_type.append(f" - {result.get('name')}")
+            externals_per_type = [
+                f" - {result.get('name')}" for result in results if result.get("category") == external_type
+            ]
 
             if externals_per_type:
                 external_type_body = "\n".join(externals_per_type)
@@ -132,51 +153,33 @@ async def info(interaction: discord.Interaction):
 
             external_response.append(f"### External {external_type.capitalize()}s\n{external_type_body}")
 
-    if external_response:
-        external_response_body = "\n## Externals\n"
-        external_response_body += "\n".join(external_response)
-    else:
-        external_response_body = ""
+    external_response_body = "\n## Externals\n" + "\n".join(external_response)
 
     response = f"{user_responses_body}{dead_character_response_body}{external_response_body}"
 
     await interaction.followup.send(response, ephemeral=True)
 
 
-@bot.tree.command(name="characters", description="Displays your currently authorized characters..")
+@bot.tree.command(name="characters", description="Displays your currently authorized characters.")
 @command_error_handler
 async def characters(interaction: discord.Interaction):
-    character_names = []
-    dead_characters = []
-
     user = User.get_or_none(User.user_id == str(interaction.user.id))
     if user is None:
-        await interaction.response.send_message("You are not a registered user.")
+        await interaction.response.send_message("You are not a registered user.", ephemeral=True)
         return
 
     await interaction.response.defer(ephemeral=True)
 
-    for character in user.characters:
-        try:
-            char_auth = base_preston.authenticate_from_token(character.token)
-        except HTTPError as exp:
-            if exp.response.status_code == 401:
-                dead_characters.append(character.character_id)
-                continue
-            else:
-                raise
-        character_name = char_auth.whoami()['character_name']
-        character_names.append(f"- {character_name}")
+    names, dead_names = await asyncio.to_thread(resolve_characters, list(user.characters))
 
-    if character_names:
-        character_names_body = "## Characters"
-        character_names_body += "\n".join(character_names)
+    if names:
+        character_names_body = "## Characters\n" + "\n".join(f"- {name}" for name in names)
     else:
         character_names_body = "<no authorized characters>"
 
-    if dead_characters:
-        dead_character_response_body = "\n## Characters with broken permissions"
-        dead_character_response_body += "\n".join(dead_characters)
+    if dead_names:
+        dead_character_response_body = "\n## Characters with broken permissions\n"
+        dead_character_response_body += "\n".join(f"- {name}" for name in dead_names)
     else:
         dead_character_response_body = ""
 
@@ -186,10 +189,11 @@ async def characters(interaction: discord.Interaction):
 
 
 @bot.tree.command(name="invite", description="Adds a user to be able to register characters.")
+@command_error_handler
 async def invite(interaction: Interaction, member: discord.Member):
     """Slash command to invite a user to register characters."""
-    if interaction.user.id != int(os.getenv("ADMIN")):
-        await interaction.response.send_message("You do not have rights to invite users.")
+    if not is_admin(interaction):
+        await interaction.response.send_message("You do not have rights to invite users.", ephemeral=True)
         return
 
     user, created = User.get_or_create(user_id=str(member.id))
@@ -204,8 +208,8 @@ async def invite(interaction: Interaction, member: discord.Member):
 @command_error_handler
 async def kick(interaction: Interaction, member: discord.Member):
     """Slash command to remove a user and their characters from the system."""
-    if interaction.user.id != int(os.getenv("ADMIN")):
-        await interaction.response.send_message("You do not have rights to kick users.")
+    if not is_admin(interaction):
+        await interaction.response.send_message("You do not have rights to kick users.", ephemeral=True)
         return
 
     await interaction.response.defer(ephemeral=True)
@@ -216,20 +220,13 @@ async def kick(interaction: Interaction, member: discord.Member):
         return
 
     removed_character_names = []
-    for character in user.characters:
-        remove_contact(character, base_preston)
-        try:
-            char_auth = base_preston.authenticate_from_token(character.token)
-        except HTTPError as exp:
-            if exp.response.status_code == 401:
-                await interaction.followup.send("ESI permissions broken.", ephemeral=True)
-                return
-            else:
-                raise
-        character_name = char_auth.whoami()['character_name']
+    for character in list(user.characters):
+        character_name = await asyncio.to_thread(public_character_name, character.character_id)
+        await asyncio.to_thread(remove_contact, character, base_preston)
         character.delete_instance()
         removed_character_names.append(character_name)
 
+    Challenge.delete().where(Challenge.user == user).execute()
     user.delete_instance()
 
     response = f"Removed the user <@{member.id}> and their characters:\n"
@@ -244,10 +241,11 @@ async def kick(interaction: Interaction, member: discord.Member):
 async def auth(interaction: Interaction):
     secret_state = secrets.token_urlsafe(60)
 
-    user = User.get_or_none(user_id=str(interaction.user.id))
+    user = User.get_or_none(User.user_id == str(interaction.user.id))
     if user is None:
         await interaction.response.send_message(
-            f"You do not have access to this bot, contact <@{os.getenv('ADMIN')}> so he allows you to register characters."
+            f"You do not have access to this bot, contact <@{ADMIN_ID}> to get access.",
+            ephemeral=True,
         )
         return
 
@@ -273,35 +271,34 @@ async def revoke(interaction: Interaction, character_name: str | None = None):
     user = User.get_or_none(User.user_id == str(interaction.user.id))
 
     if user is None:
-        await interaction.followup.defer(f"You did not have any authorized characters in the first place.")
+        await interaction.followup.send(
+            "You did not have any authorized characters in the first place.", ephemeral=True
+        )
         return
 
     if character_name is None:
+        for character in list(user.characters):
+            await asyncio.to_thread(remove_contact, character, base_preston)
+            character.delete_instance()
 
-        user_characters = Character.select().where(Character.user == user)
-        if user_characters:
-            for character in user_characters:
-                remove_contact(character, base_preston)
-                character.delete_instance()
-
-        user.delete_instance()
-        await interaction.followup.send(f"Successfully revoked access to all your characters.", ephemeral=True)
+        # Keep the user registered so they can link characters again without a new invite
+        await interaction.followup.send("Successfully revoked access to all your characters.", ephemeral=True)
         return
 
-    else:
-        try:
-            character_id = await lookup(base_preston, character_name, return_type="characters")
-        except ValueError:
-            await interaction.followup.send(f"Args `{character_name}` could not be parsed or looked up.")
-            return
-        character = user.characters.select().where(Character.character_id == character_id).first()
-        if not character:
-            await interaction.followup.send("You have no character with that name linked.")
-            return
+    try:
+        character_id = await lookup(base_preston, character_name, return_type="characters")
+    except ValueError:
+        await interaction.followup.send(f"Args `{character_name}` could not be parsed or looked up.", ephemeral=True)
+        return
 
-        remove_contact(character, base_preston)
-        character.delete_instance()
-        await interaction.followup.send(f"Successfully removed {character_name}.", ephemeral=True)
+    character = user.characters.where(Character.character_id == str(character_id)).first()
+    if not character:
+        await interaction.followup.send("You have no character with that name linked.", ephemeral=True)
+        return
+
+    await asyncio.to_thread(remove_contact, character, base_preston)
+    character.delete_instance()
+    await interaction.followup.send(f"Successfully removed {character_name}.", ephemeral=True)
 
 
 @bot.tree.command(
@@ -320,21 +317,19 @@ async def add_external(
 ):
     await interaction.response.defer(ephemeral=True)
 
-    if not interaction.user.id == int(os.getenv("ADMIN")):
-        await interaction.followup.send(f"You do not have rights to add external contacts.")
+    if not is_admin(interaction):
+        await interaction.followup.send("You do not have rights to add external contacts.", ephemeral=True)
         return
 
     try:
         contact_id = await lookup(base_preston, entity_name, return_type=entity_type + "s")
     except ValueError:
-        await interaction.followup.send(f"Args `{entity_name}` could not be parsed or looked up.")
+        await interaction.followup.send(f"Args `{entity_name}` could not be parsed or looked up.", ephemeral=True)
         return
 
-    contact, created = ExternalContact.get_or_create(
-        contact_id=contact_id,
-    )
+    contact, created = ExternalContact.get_or_create(contact_id=str(contact_id))
 
-    add_external_contact(contact_id, base_preston)
+    await asyncio.to_thread(add_external_contact, contact_id, base_preston)
 
     if created:
         await interaction.followup.send(f"Successfully added {entity_name} as a contact.", ephemeral=True)
@@ -358,19 +353,17 @@ async def remove_external(
 ):
     await interaction.response.defer(ephemeral=True)
 
-    if not interaction.user.id == int(os.getenv("ADMIN")):
-        await interaction.followup.send(f"You do not have rights to add external contacts.")
+    if not is_admin(interaction):
+        await interaction.followup.send("You do not have rights to remove external contacts.", ephemeral=True)
         return
 
     try:
         contact_id = await lookup(base_preston, entity_name, return_type=entity_type + "s")
     except ValueError:
-        await interaction.followup.send(f"Args `{entity_name}` could not be parsed or looked up.")
+        await interaction.followup.send(f"Args `{entity_name}` could not be parsed or looked up.", ephemeral=True)
         return
 
-    contact = ExternalContact.get_or_none(
-        contact_id=contact_id,
-    )
+    contact = ExternalContact.get_or_none(ExternalContact.contact_id == str(contact_id))
 
     if contact is None:
         await interaction.followup.send(
@@ -378,7 +371,7 @@ async def remove_external(
         )
         return
 
-    remove_external_contact(contact_id, base_preston)
+    await asyncio.to_thread(remove_external_contact, contact_id, base_preston)
 
     contact.delete_instance()
     await interaction.followup.send(f"Successfully removed {entity_name}.", ephemeral=True)
